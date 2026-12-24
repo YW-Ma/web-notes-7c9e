@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="robots" content="noindex,nofollow,noarchive" />
+  <meta name="referrer" content="no-referrer" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; img-src 'self' blob: data:; connect-src 'self';" />
+  <title>Notes</title>
+  <style id="gate-style">
+    *{box-sizing:border-box}
+    html,body{margin:0;padding:0;min-height:100vh;background:#080b12;color:#f1f5f9;font-family:system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;display:grid;place-items:center}
+    .gate-card{width:min(380px,calc(100vw - 32px));padding:28px 24px;border-radius:20px;background:#121927;border:1px solid rgba(148,163,184,0.2);box-shadow:0 24px 60px rgba(0,0,0,0.55);text-align:center}
+    .gate-icon{width:48px;height:48px;margin:0 auto 14px;border-radius:14px;background:rgba(16,185,129,0.14);border:1px solid rgba(16,185,129,0.35);display:grid;place-items:center;font-size:22px}
+    h1{margin:0 0 6px;font-size:1.15rem;font-weight:700}
+    p{margin:0 0 18px;font-size:0.84rem;color:#94a3b8;line-height:1.45}
+    input[type="password"],input[type="text"]{width:100%;padding:12px 14px;border-radius:12px;border:1px solid rgba(148,163,184,0.28);background:#0c111b;color:#f8fafc;font-size:1rem;letter-spacing:0.08em;text-align:center;text-transform:uppercase;outline:none}
+    input:focus{border-color:#10b981;box-shadow:0 0 0 3px rgba(16,185,129,0.18)}
+    .remember{display:flex;align-items:center;justify-content:center;gap:8px;margin:12px 0 16px;font-size:0.8rem;color:#94a3b8;cursor:pointer}
+    .gate-btn{width:100%;padding:12px;border:none;border-radius:12px;background:linear-gradient(135deg,#10b981,#059669);color:#fff;font-size:0.95rem;font-weight:700;cursor:pointer}
+    .gate-btn:disabled{opacity:0.6;cursor:wait}
+    .gate-err{margin-top:12px;font-size:0.82rem;color:#f87171;min-height:1.2em}
+  </style>
+</head>
+<body>
+  <div class="gate-card" id="gate">
+    <div class="gate-icon" aria-hidden="true">&#128274;</div>
+    <h1>&#36755;&#20837;&#35775;&#38382;&#21475;&#20196; / Access Code</h1>
+    <p>&#27492;&#39029;&#38754;&#24050;&#22312;&#26412;&#22320;&#21152;&#23494;&#20445;&#25252;&#65292;&#35831;&#36755;&#20837;&#21475;&#20196;&#21518;&#26597;&#30475;&#12290;</p>
+    <form id="gate-form">
+      <input id="code-input" type="password" autocomplete="current-password" placeholder="XXXX-XXXX-XXXX" required />
+      <label class="remember">
+        <input id="remember-chk" type="checkbox" checked />
+        <span>&#22312;&#27492;&#35774;&#22791;&#35760;&#20303;&#35299;&#38145;&#29366;&#24577;</span>
+      </label>
+      <button type="submit" class="gate-btn" id="unlock-btn">&#35299;&#38145; / Unlock</button>
+    </form>
+    <div class="gate-err" id="gate-err"></div>
+  </div>
+  <script>
+  (() => {
+    "use strict";
+    const SALT_B64 = "9ph/68ZA37CI3dTcuZ0iZg==";
+    const IV_B64 = "5eA1djp87Gz+633p";
+    const NUM_CHUNKS = 7;
+    const ITERS = 210000;
+    const STORE_KEY = "_nv_k_v1";
+
+    const b64ToBytes = (b64) => {
+      const s = atob(b64);
+      const u = new Uint8Array(s.length);
+      for (let i = 0; i < s.length; i++) u[i] = s.charCodeAt(i);
+      return u;
+    };
+    const bytesToB64 = (buf) => {
+      const u = new Uint8Array(buf);
+      let s = "";
+      for (let i = 0; i < u.length; i++) s += String.fromCharCode(u[i]);
+      return btoa(s);
+    };
+    const normCode = (raw) => String(raw || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+
+    async function deriveKey(code) {
+      const base = await crypto.subtle.importKey(
+        "raw",
+        new TextEncoder().encode(code),
+        "PBKDF2",
+        false,
+        ["deriveKey"]
+      );
+      return crypto.subtle.deriveKey(
+        { name: "PBKDF2", salt: b64ToBytes(SALT_B64), iterations: ITERS, hash: "SHA-256" },
+        base,
+        { name: "AES-GCM", length: 256 },
+        true,
+        ["decrypt"]
+      );
+    }
+
+    async function fetchCiphertext(onProgress) {
+      const parts = [];
+      let total = 0;
+      for (let i = 0; i < NUM_CHUNKS; i++) {
+        if (onProgress) onProgress(`Loading ${i + 1}/${NUM_CHUNKS}...`);
+        const res = await fetch(`./chunk-${i}.bin`, { cache: "force-cache" });
+        if (!res.ok) throw new Error("Chunk fetch failed: " + res.status);
+        const buf = new Uint8Array(await res.arrayBuffer());
+        parts.push(buf);
+        total += buf.length;
+      }
+      const out = new Uint8Array(total);
+      let off = 0;
+      for (const p of parts) { out.set(p, off); off += p.length; }
+      return out;
+    }
+
+    async function unlockWithKey(cryptoKey, saveRawKey) {
+      const errEl = document.getElementById("gate-err");
+      const btn = document.getElementById("unlock-btn");
+      btn.disabled = true;
+      errEl.style.color = "#94a3b8";
+      try {
+        const cipher = await fetchCiphertext((msg) => { errEl.textContent = msg; });
+        errEl.textContent = "Decrypting...";
+        const plainBuf = await crypto.subtle.decrypt(
+          { name: "AES-GCM", iv: b64ToBytes(IV_B64) },
+          cryptoKey,
+          cipher
+        );
+        if (saveRawKey) {
+          try {
+            const raw = await crypto.subtle.exportKey("raw", cryptoKey);
+            localStorage.setItem(STORE_KEY, bytesToB64(raw));
+          } catch {}
+        }
+        const view = new DataView(plainBuf);
+        const metaLen = view.getUint32(0, false);
+        const metaBytes = new Uint8Array(plainBuf, 4, metaLen);
+        const meta = JSON.parse(new TextDecoder("utf-8").decode(metaBytes));
+        const blobBase = 4 + metaLen;
+
+        const pathMap = {};
+        for (const [relPath, f] of Object.entries(meta.files)) {
+          const slice = new Uint8Array(plainBuf, blobBase + f.offset, f.length);
+          const blob = new Blob([slice], { type: f.mime });
+          pathMap[relPath] = URL.createObjectURL(blob);
+        }
+
+        const resolveImgs = { characters: {}, posters: {} };
+        for (const [cid, obj] of Object.entries(meta.manifest.characters || {})) {
+          resolveImgs.characters[cid] = {
+            char: obj.char ? (pathMap[obj.char] || null) : null,
+            actor: obj.actor ? (pathMap[obj.actor] || null) : null,
+          };
+        }
+        for (const [pid, rel] of Object.entries(meta.manifest.posters || {})) {
+          resolveImgs.posters[pid] = rel ? (pathMap[rel] || null) : null;
+        }
+        window[meta.imgGlobal] = resolveImgs;
+
+        // Replace lock screen with decrypted app
+        const gs = document.getElementById("gate-style");
+        if (gs) gs.remove();
+        const st = document.createElement("style");
+        st.textContent = meta.css;
+        document.head.appendChild(st);
+        document.documentElement.lang = "zh-CN";
+        document.documentElement.dataset.theme = "dark";
+        document.title = meta.title;
+        document.body.innerHTML = meta.bodyHtml;
+
+        // Inject lock button into header
+        const actions = document.querySelector(".header-actions");
+        if (actions) {
+          const lockBtn = document.createElement("button");
+          lockBtn.type = "button";
+          lockBtn.className = "icon-btn";
+          lockBtn.id = "site-lock-btn";
+          lockBtn.textContent = "\uD83D\uDD12 \u9501\u5B9A";
+          lockBtn.addEventListener("click", () => {
+            try { localStorage.removeItem(STORE_KEY); } catch {}
+            location.reload();
+          });
+          actions.appendChild(lockBtn);
+        }
+
+        // Execute app datasets and runtime
+        (0, eval)(meta.charactersJs);
+        (0, eval)(meta.loreJs);
+        (0, eval)(meta.appJs);
+      } catch (e) {
+        btn.disabled = false;
+        errEl.style.color = "#f87171";
+        errEl.textContent = "\u53E3\u4EE4\u4E0D\u6B63\u786E\u6216\u6570\u636E\u635F\u574F / Invalid code";
+        try { localStorage.removeItem(STORE_KEY); } catch {}
+        throw e;
+      }
+    }
+
+    document.getElementById("gate-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const raw = document.getElementById("code-input").value;
+      const code = normCode(raw);
+      const remember = document.getElementById("remember-chk").checked;
+      if (!code) return;
+      try {
+        const key = await deriveKey(code);
+        await unlockWithKey(key, remember);
+      } catch {}
+    });
+
+    // Auto-unlock from URL hash (#k=...) or remembered device key
+    (async () => {
+      const hashMatch = (location.hash || "").match(/#k=([^&]+)/i);
+      if (hashMatch) {
+        const code = normCode(decodeURIComponent(hashMatch[1]));
+        history.replaceState(null, "", location.pathname + location.search);
+        if (code) {
+          try {
+            const key = await deriveKey(code);
+            await unlockWithKey(key, true);
+            return;
+          } catch {}
+        }
+      }
+      try {
+        const saved = localStorage.getItem(STORE_KEY);
+        if (saved) {
+          const key = await crypto.subtle.importKey(
+            "raw",
+            b64ToBytes(saved),
+            { name: "AES-GCM", length: 256 },
+            false,
+            ["decrypt"]
+          );
+          await unlockWithKey(key, false);
+        }
+      } catch {}
+    })();
+  })();
+  </script>
+</body>
+</html>
